@@ -52,3 +52,12 @@ target_include_directories(test_xran_pkt_ext_neg PRIVATE ../)
 add_dependencies(tests test_xran_pkt_ext_neg)
 add_test(NAME test_xran_pkt_ext_neg COMMAND test_xran_pkt_ext_neg)
 set_property(TEST test_xran_pkt_ext_neg PROPERTY LABELS fronthaul)
+
+# Writes the DMRS-BF C-Plane formats to a pcap for a Wireshark cross-check. The ctest runs the encoders of each frame.
+add_executable(xran_pkt_st5_pcap xran_pkt_st5_pcap.c)
+target_link_libraries(xran_pkt_st5_pcap PRIVATE xran_pkt PkgConfig::dpdk ${PCAP_LIBRARIES})
+target_compile_options(xran_pkt_st5_pcap PRIVATE ${dpdk_CFLAGS})
+target_include_directories(xran_pkt_st5_pcap PRIVATE ../ ${PCAP_INCLUDE_DIRS})
+add_dependencies(tests xran_pkt_st5_pcap)
+add_test(NAME xran_pkt_st5_pcap COMMAND xran_pkt_st5_pcap ${CMAKE_CURRENT_BINARY_DIR}/st5_dmrs_bf.pcap)
+set_property(TEST xran_pkt_st5_pcap PROPERTY LABELS fronthaul)
