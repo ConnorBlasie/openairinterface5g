@@ -132,11 +132,122 @@ static void test_check(void)
   assert(xran_dmrs_bf_cfg_check(&c) == NULL);
 }
 
+// Port list of the map tests: eAxC 0x0100 with members 0x0101 to 0x010A (portListIndex 2 to 11)
+static xran_dmrs_bf_cfg_t map_cfg(void)
+{
+  xran_dmrs_bf_cfg_t cfg = ref_cfg();
+  cfg.num_port_lists = 1;
+  cfg.port_lists[0].representative = 0x0100;
+  cfg.port_lists[0].num_members = 10;
+  for (int m = 0; m < 10; m++)
+    cfg.port_lists[0].members[m] = 0x0101 + m;
+  return cfg;
+}
+
+// Encodes then decodes SE 10, as the O-DU sends it and the O-RU reads it, and maps the result on eAxC 0x0100
+static int map_via_wire(const xran_dmrs_bf_cfg_t *cfg,
+                        uint16_t section_ue_id,
+                        const xran_se10_hdr_t *hdr,
+                        const xran_se10_port_t *ports,
+                        xran_dmrs_bf_layer_t *layers)
+{
+  uint8_t buf[512];
+  size_t len;
+  assert(xran_encode_se10(hdr, ports, buf, sizeof(buf), &len) == XRAN_EXT_OK);
+  xran_se10_hdr_t dec_hdr;
+  xran_se10_port_t dec_ports[XRAN_SE10_MAX_PORTS];
+  assert(xran_decode_se10(buf, len, XRAN_SE10_MAX_PORTS, &dec_hdr, dec_ports) == XRAN_EXT_OK);
+  return xran_dmrs_bf_map_layers(cfg, 0x0100, section_ue_id, &dec_hdr, dec_ports, 12, layers);
+}
+
+// The (eAxC, ueId) of each UE layer equals the encoder input, for 1, 2, 4 and 8 layers with 10b and 11b
+static void test_map_layers(void)
+{
+  const xran_dmrs_bf_cfg_t cfg = map_cfg();
+  const int n_layers[] = {1, 2, 4, 8};
+  for (unsigned t = 0; t < sizeof(n_layers) / sizeof(n_layers[0]); t++) {
+    const int n = n_layers[t];
+    xran_dmrs_bf_layer_t want[8] = {0}, got[12];
+    for (int k = 0; k < n; k++)
+      want[k].ue_id = 0x20 + k;
+
+    // 10b: layer k is on the k-th member, layer 0 on the representative
+    xran_se10_hdr_t hdr = {.beamGroupType = XRAN_SE10_BGT_10B, .numPortc = n - 1};
+    xran_se10_port_t ports[8] = {0};
+    for (int k = 0; k < n; k++)
+      want[k].eaxc = k == 0 ? 0x0100 : 0x0100 + k;
+    for (int k = 1; k < n; k++)
+      ports[k - 1].id = want[k].ue_id;
+    if (n == 1) {
+      // No SE 10 for one layer (12.6.1.3.1.3)
+      assert(xran_dmrs_bf_map_layers(&cfg, 0x0100, want[0].ue_id, NULL, NULL, 12, got) == 1);
+    } else {
+      assert(map_via_wire(&cfg, want[0].ue_id, &hdr, ports, got) == n);
+    }
+    assert(memcmp(got, want, n * sizeof(*want)) == 0);
+
+    // 11b: the layers in reverse port-list order, from the last member down
+    hdr = (xran_se10_hdr_t){.beamGroupType = XRAN_SE10_BGT_11B, .numPortc = n, .firstPortListIndex = 11};
+    for (int k = 0; k < n; k++) {
+      const int index = 11 - k;
+      want[k].eaxc = 0x0100 + index - 1;
+      if (k > 0)
+        ports[k - 1] = (xran_se10_port_t){.id = want[k].ue_id, .portListIndex = index};
+    }
+    assert(map_via_wire(&cfg, want[0].ue_id, &hdr, ports, got) == n);
+    assert(memcmp(got, want, n * sizeof(*want)) == 0);
+  }
+
+  // A ueId of 0x7FFF is not scheduled (7.7.10.1): 10b with the second member skipped
+  const xran_se10_hdr_t hdr = {.beamGroupType = XRAN_SE10_BGT_10B, .numPortc = 3};
+  const xran_se10_port_t ports[3] = {{.id = 5}, {.id = 0x7FFF}, {.id = 7}};
+  xran_dmrs_bf_layer_t got[12];
+  assert(map_via_wire(&cfg, 4, &hdr, ports, got) == 3);
+  const xran_dmrs_bf_layer_t want[3] = {{0x0100, 4}, {0x0101, 5}, {0x0103, 7}};
+  assert(memcmp(got, want, sizeof(want)) == 0);
+
+  // A section without SE 10 needs no port list
+  xran_dmrs_bf_cfg_t no_lists = cfg;
+  no_lists.num_port_lists = 0;
+  assert(xran_dmrs_bf_map_layers(&no_lists, 0x0300, 4, NULL, NULL, 12, got) == 1);
+  assert(got[0].eaxc == 0x0300 && got[0].ue_id == 4);
+}
+
+// Each SE 10 that doesn't fit the port lists gives its error
+static void test_map_errors(void)
+{
+  const xran_dmrs_bf_cfg_t cfg = map_cfg();
+  xran_dmrs_bf_layer_t got[12];
+  xran_se10_port_t ports[XRAN_SE10_MAX_PORTS] = {{.id = 1, .portListIndex = 2}, {.id = 2, .portListIndex = 3}};
+  xran_se10_hdr_t hdr = {.beamGroupType = XRAN_SE10_BGT_10B, .numPortc = 2};
+  assert(xran_dmrs_bf_map_layers(&cfg, 0x0200, 0, &hdr, ports, 12, got) == XRAN_DMRS_BF_MAP_ERR_PORT_LIST);
+  for (uint8_t bgt = XRAN_SE10_BGT_00B; bgt <= XRAN_SE10_BGT_01B; bgt++) {
+    hdr.beamGroupType = bgt;
+    assert(xran_dmrs_bf_map_layers(&cfg, 0x0100, 0, &hdr, ports, 12, got) == XRAN_DMRS_BF_MAP_ERR_BEAM_GROUP_TYPE);
+  }
+  hdr = (xran_se10_hdr_t){.beamGroupType = XRAN_SE10_BGT_10B, .numPortc = 11};
+  assert(xran_dmrs_bf_map_layers(&cfg, 0x0100, 0, &hdr, ports, 12, got) == XRAN_DMRS_BF_MAP_ERR_NUM_PORTC);
+  hdr.numPortc = 10; // all members: 11 layers
+  assert(xran_dmrs_bf_map_layers(&cfg, 0x0100, 0, &hdr, ports, 10, got) == XRAN_DMRS_BF_MAP_ERR_TOO_MANY);
+
+  hdr = (xran_se10_hdr_t){.beamGroupType = XRAN_SE10_BGT_11B, .numPortc = 3, .firstPortListIndex = 12};
+  assert(xran_dmrs_bf_map_layers(&cfg, 0x0100, 0, &hdr, ports, 12, got) == XRAN_DMRS_BF_MAP_ERR_PORT_LIST_INDEX);
+  hdr.firstPortListIndex = 1;
+  ports[1].portListIndex = 0; // reserved
+  assert(xran_dmrs_bf_map_layers(&cfg, 0x0100, 0, &hdr, ports, 12, got) == XRAN_DMRS_BF_MAP_ERR_PORT_LIST_INDEX);
+  ports[1].portListIndex = 2; // the same eAxC as ports[0]
+  assert(xran_dmrs_bf_map_layers(&cfg, 0x0100, 0, &hdr, ports, 12, got) == XRAN_DMRS_BF_MAP_ERR_DUP_EAXC);
+  ports[1].portListIndex = 1; // the same eAxC as the section header
+  assert(xran_dmrs_bf_map_layers(&cfg, 0x0100, 0, &hdr, ports, 12, got) == XRAN_DMRS_BF_MAP_ERR_DUP_EAXC);
+}
+
 int main(void)
 {
   test_hash_reference();
   test_hash_changes();
   test_check();
+  test_map_layers();
+  test_map_errors();
   printf("test_xran_pkt_dmrs_bf_cfg passed\n");
   return 0;
 }

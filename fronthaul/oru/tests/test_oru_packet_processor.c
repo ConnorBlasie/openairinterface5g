@@ -4137,6 +4137,110 @@ void test_st5_dispatch(void)
   printf("Section Type 5 dispatch passed!\n");
 }
 
+// SE 10 (if hdr is not NULL) followed by SE 24 with n_layers entries, from the P2 encoders, into buf. Returns the
+// length of the chain.
+static size_t build_st5_chain(uint8_t *buf, size_t avail, const xran_se10_hdr_t *hdr, const xran_se10_port_t *ports, int n_layers)
+{
+  size_t len = 0;
+  if (hdr != NULL) {
+    xran_se10_hdr_t h = *hdr;
+    h.ef = 1;
+    assert(xran_encode_se10(&h, ports, buf, avail, &len) == XRAN_EXT_OK);
+  }
+  const xran_se24_hdr_t se24 = {.userGroupSize = n_layers, .userGroupId = 1};
+  xran_se24_entry_t entries[ORU_UG_MAX_LAYERS] = {{.entryType = XRAN_SE24_ENTRY_CP_OFDM,
+                                                   .ueIdReset = 1,
+                                                   .dmrsSymbolMask = 1 << 2,
+                                                   .scrambling = 7,
+                                                   .lastPrb = 9,
+                                                   .cdmWithoutData = 2}};
+  for (int i = 1; i < n_layers; i++)
+    entries[i] = (xran_se24_entry_t){.entryType = XRAN_SE24_ENTRY_INHERIT_PERSIST, .dmrsPortNumber = i};
+  size_t se24_len;
+  assert(xran_encode_se24(&se24, entries, n_layers, buf + len, avail - len, &se24_len) == XRAN_EXT_OK);
+  return len + se24_len;
+}
+
+// Sends one Section Type 5 section on eAxC eaxc with the given SE 10 and SE 24, and returns the stats after it
+static oru_packet_processor_stats_t send_st5_se10(void *ctx,
+                                                  uint16_t eaxc,
+                                                  const xran_se10_hdr_t *hdr,
+                                                  const xran_se10_port_t *ports,
+                                                  int n_layers)
+{
+  uint8_t chain[512];
+  const test_section5_t sec = {.section_id = 1,
+                               .ue_id = 8,
+                               .num_prbc = 10,
+                               .num_symbol = 4,
+                               .ext = chain,
+                               .ext_len = build_st5_chain(chain, sizeof(chain), hdr, ports, n_layers)};
+  send_st5_message(ctx, XRAN_DIR_UL, 52, eaxc, &sec, 1);
+  oru_packet_processor_stats_t stats;
+  get_packet_processor_stats(ctx, &stats);
+  return stats;
+}
+
+// The O-RU accepts a section whose SE 10 fits the port list of its eAxC, and counts and drops the others
+void test_st5_se10(void)
+{
+  printf("Testing Section Type 5 SE 10...\n");
+  void *ctx = init_ul_test_ctx();
+  const xran_dmrs_bf_cfg_t cfg = test_dmrs_bf_cfg();
+  set_dmrs_bf_config(ctx, &cfg);
+  const xran_se10_port_t ports[8] = {{.id = 9, .portListIndex = 3}, {.id = 10, .portListIndex = 8}};
+
+  const xran_se10_hdr_t bgt10 = {.beamGroupType = XRAN_SE10_BGT_10B, .numPortc = 2};
+  oru_packet_processor_stats_t st = send_st5_se10(ctx, 0x0100, &bgt10, ports, 3);
+  assert(st.cplane_st5_sections == 1 && st.cplane_err_st5_se10 == 0);
+  const xran_se10_hdr_t bgt11 = {.beamGroupType = XRAN_SE10_BGT_11B, .numPortc = 3, .firstPortListIndex = 1};
+  st = send_st5_se10(ctx, 0x0100, &bgt11, ports, 3);
+  assert(st.cplane_st5_sections == 2 && st.cplane_err_st5_se10 == 0);
+
+  // Each of these is counted once and makes no section
+  const xran_se10_hdr_t bgt01 = {.beamGroupType = XRAN_SE10_BGT_01B, .numPortc = 2};
+  const xran_se10_hdr_t too_many = {.beamGroupType = XRAN_SE10_BGT_10B, .numPortc = 8};
+  const xran_se10_hdr_t bad_index = {.beamGroupType = XRAN_SE10_BGT_11B, .numPortc = 2, .firstPortListIndex = 9};
+  st = send_st5_se10(ctx, 0x0100, &bgt01, ports, 1);
+  assert(st.cplane_err_st5_se10 == 1);
+  st = send_st5_se10(ctx, 0x0100, &too_many, ports, 9);
+  assert(st.cplane_err_st5_se10 == 2);
+  st = send_st5_se10(ctx, 0x0100, &bad_index, ports, 2);
+  assert(st.cplane_err_st5_se10 == 3);
+  st = send_st5_se10(ctx, 0x0200, &bgt10, ports, 3); // no port list
+  assert(st.cplane_err_st5_se10 == 4);
+
+  // Two SE 10 in one section
+  uint8_t chain[512];
+  size_t len;
+  xran_se10_hdr_t first = bgt10;
+  first.ef = 1;
+  assert(xran_encode_se10(&first, ports, chain, sizeof(chain), &len) == XRAN_EXT_OK);
+  len += build_st5_chain(chain + len, sizeof(chain) - len, &bgt10, ports, 3);
+  const test_section5_t twice = {.section_id = 1, .ue_id = 8, .num_prbc = 10, .num_symbol = 4, .ext = chain, .ext_len = len};
+  send_st5_message(ctx, XRAN_DIR_UL, 52, 0x0100, &twice, 1);
+  get_packet_processor_stats(ctx, &st);
+  assert(st.cplane_err_st5_se10 == 5 && st.cplane_st5_sections == 2);
+
+  // ueId 0x7FFF on all ports: no scheduled UE layer (12.6.1.3.1.2). It is counted apart from a bad SE 10.
+  const xran_se10_port_t unscheduled[2] = {{.id = 0x7FFF}, {.id = 0x7FFF}};
+  const xran_se10_hdr_t bgt10_2 = {.beamGroupType = XRAN_SE10_BGT_10B, .numPortc = 2};
+  const test_section5_t none = {.section_id = 1,
+                                .ue_id = 0x7FFF,
+                                .num_prbc = 10,
+                                .num_symbol = 4,
+                                .ext = chain,
+                                .ext_len = build_st5_chain(chain, sizeof(chain), &bgt10_2, unscheduled, 1)};
+  send_st5_message(ctx, XRAN_DIR_UL, 52, 0x0100, &none, 1);
+  const test_section5_t none_no_se10 = {.section_id = 1, .ue_id = 0x7FFF, .num_prbc = 10, .num_symbol = 4};
+  send_st5_message(ctx, XRAN_DIR_UL, 52, 0x0100, &none_no_se10, 1);
+  get_packet_processor_stats(ctx, &st);
+  assert(st.cplane_err_st5_no_layer == 2 && st.cplane_err_st5_se10 == 5 && st.cplane_st5_sections == 2);
+
+  cleanup_packet_processor(ctx);
+  printf("Section Type 5 SE 10 passed!\n");
+}
+
 int main(int argc, char **argv)
 {
   setup_dpdk(argc, argv);
@@ -4165,6 +4269,8 @@ int main(int argc, char **argv)
   test_section_id_repeated();
   usleep(10000);
   test_st5_dispatch();
+  usleep(10000);
+  test_st5_se10();
   usleep(10000);
   test_cplane_uplane_match();
 
