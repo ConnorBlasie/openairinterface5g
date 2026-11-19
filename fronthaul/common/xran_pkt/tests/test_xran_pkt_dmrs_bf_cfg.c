@@ -241,6 +241,61 @@ static void test_map_errors(void)
   assert(xran_dmrs_bf_map_layers(&cfg, 0x0100, 0, &hdr, ports, 12, got) == XRAN_DMRS_BF_MAP_ERR_DUP_EAXC);
 }
 
+// Inherit entries take the last preceding entryType 2 or 3 entry, with their own dmrsPortNumber and the ueIdReset of
+// their entryType. entryType 3 gets dType 0 and cdmWithoutData 2 (CUS v16.01 7.7.24.3).
+static void test_resolve_se24(void)
+{
+  const xran_se24_entry_t cp = {.entryType = XRAN_SE24_ENTRY_CP_OFDM,
+                                .dmrsPortNumber = 0,
+                                .ueIdReset = 1,
+                                .dmrsSymbolMask = 0x0804,
+                                .scrambling = 0x1234,
+                                .nscid = 1,
+                                .firstPrb = 10,
+                                .lastPrb = 20,
+                                .dType = 1,
+                                .cdmWithoutData = 3,
+                                .lambda = 1};
+  const xran_se24_entry_t dft = {.entryType = XRAN_SE24_ENTRY_DFT_S_OFDM,
+                                 .dmrsPortNumber = 2,
+                                 .ueIdReset = 0,
+                                 .dmrsSymbolMask = 0x0004,
+                                 .scrambling = 77,
+                                 .firstPrb = 30,
+                                 .lastPrb = 40,
+                                 .lowPaprType = 1,
+                                 .hoppingMode = 2};
+  const xran_se24_entry_t in[5] = {
+      cp,
+      {.entryType = XRAN_SE24_ENTRY_INHERIT_PERSIST, .dmrsPortNumber = 1},
+      dft,
+      {.entryType = XRAN_SE24_ENTRY_INHERIT_RESET, .dmrsPortNumber = 3},
+      {.entryType = XRAN_SE24_ENTRY_INHERIT_PERSIST, .dmrsPortNumber = 4},
+  };
+  xran_se24_entry_t want[5] = {cp, cp, dft, dft, dft};
+  want[1].dmrsPortNumber = 1;
+  want[1].ueIdReset = 0;
+  for (int i = 2; i < 5; i++) {
+    want[i].dType = 0;
+    want[i].cdmWithoutData = 2;
+  }
+  want[3].dmrsPortNumber = 3;
+  want[3].ueIdReset = 1;
+  want[4].dmrsPortNumber = 4;
+  want[4].ueIdReset = 0;
+  xran_se24_entry_t out[5];
+  memset(out, 0xA5, sizeof(out));
+  xran_dmrs_bf_resolve_se24(in, 5, out);
+  for (int i = 0; i < 5; i++) {
+    const xran_se24_entry_t *a = &out[i], *b = &want[i];
+    assert(a->entryType == b->entryType && a->dmrsPortNumber == b->dmrsPortNumber && a->ueIdReset == b->ueIdReset);
+    assert(a->dmrsSymbolMask == b->dmrsSymbolMask && a->scrambling == b->scrambling && a->nscid == b->nscid);
+    assert(a->firstPrb == b->firstPrb && a->lastPrb == b->lastPrb);
+    assert(a->dType == b->dType && a->cdmWithoutData == b->cdmWithoutData && a->lambda == b->lambda);
+    assert(a->lowPaprType == b->lowPaprType && a->hoppingMode == b->hoppingMode);
+  }
+}
+
 int main(void)
 {
   test_hash_reference();
@@ -248,6 +303,7 @@ int main(void)
   test_check();
   test_map_layers();
   test_map_errors();
+  test_resolve_se24();
   printf("test_xran_pkt_dmrs_bf_cfg passed\n");
   return 0;
 }
