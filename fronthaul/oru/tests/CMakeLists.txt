@@ -47,6 +47,16 @@ set_property(TEST test_oru_pcap_beamids PROPERTY LABELS fronthaul)
 
 add_dependencies(tests test_oru_pcap)
 
+# Section Type 5 capture, generated at test time with the P2 encoders and replayed into the O-RU
+add_executable(gen_st5_pcap gen_st5_pcap.c)
+add_dependencies(tests gen_st5_pcap)
+target_link_libraries(gen_st5_pcap PRIVATE xran_pkt ${PCAP_LIBRARIES})
+target_include_directories(gen_st5_pcap PRIVATE ${PCAP_INCLUDE_DIRS})
+add_test(NAME test_oru_pcap_st5_gen COMMAND gen_st5_pcap ${CMAKE_CURRENT_BINARY_DIR}/st5_reference.pcap)
+set_tests_properties(test_oru_pcap_st5_gen PROPERTIES FIXTURES_SETUP st5_pcap LABELS fronthaul)
+add_test(NAME test_oru_pcap_st5 COMMAND test_oru_pcap ${CMAKE_CURRENT_BINARY_DIR}/st5_reference.pcap 1 42 3 1 6 4 5 9600 0 --st5-reference -- ${DPDK_TEST_ARGS} "--file-prefix=test_oru_pcap_st5")
+set_tests_properties(test_oru_pcap_st5 PROPERTIES FIXTURES_REQUIRED st5_pcap LABELS fronthaul)
+
 add_executable(test_oru_fh test_oru_fh.c)
 target_link_libraries(test_oru_fh PRIVATE oru_fh xran_pkt PkgConfig::dpdk)
 add_dependencies(tests test_oru_fh)

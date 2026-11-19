@@ -18,6 +18,7 @@
 #include "xran_pkt_bfw.h"
 #include "log.h"
 #include "common/config/config_userapi.h"
+#include "st5_pcap_ref.h"
 
 // The RU port eAxC layout, as nr-oru builds it without eAxC lists. init_packet_processor() copies it.
 static const oru_eaxc_lists_t *ru_ports(int prach_eaxc_offset)
@@ -424,6 +425,112 @@ static void ref_check_packet(const struct pcap_pkthdr *h, const u_char *pkt)
     REF_CHECK(false, "unexpected eCPRI message type %d", msg_type);
 }
 
+/*
+ * --st5-reference: the Section Type 5 capture of gen_st5_pcap. Each user-group job must equal its user group in
+ * st5_pcap_ref.h, and each user group must make exactly one job.
+ */
+static bool st5_ref;
+static int st5_jobs_seen[ST5_REF_NUM_UL_SLOTS][ST5_REF_GROUPS_PER_SLOT];
+static uint64_t st5_jobs, st5_errors;
+
+#define ST5_CHECK(cond, ...)        \
+  do {                              \
+    if (!(cond)) {                  \
+      if (st5_errors++ < 20) {      \
+        printf("user-group job: "); \
+        printf(__VA_ARGS__);        \
+        printf("\n");               \
+      }                             \
+      return;                       \
+    }                               \
+  } while (0)
+
+static bool se24_entry_eq(const xran_se24_entry_t *a, const xran_se24_entry_t *b)
+{
+  return a->entryType == b->entryType && a->dmrsPortNumber == b->dmrsPortNumber && a->ueIdReset == b->ueIdReset
+         && a->dmrsSymbolMask == b->dmrsSymbolMask && a->scrambling == b->scrambling && a->nscid == b->nscid
+         && a->firstPrb == b->firstPrb && a->lastPrb == b->lastPrb && a->dType == b->dType && a->cdmWithoutData == b->cdmWithoutData
+         && a->lambda == b->lambda && a->lowPaprType == b->lowPaprType && a->hoppingMode == b->hoppingMode;
+}
+
+static void st5_check_job(const ug_job_t *job)
+{
+  st5_jobs++;
+  const int abs_slot = job->frame * ST5_REF_SLOTS_PER_FRAME + job->slot_in_frame;
+  const int k = (abs_slot - 4) / 5;
+  const int g = job->section_id - 1;
+  ST5_CHECK(
+      job->hyper_frame == 0 && abs_slot % 5 == 4 && k >= 0 && k < ST5_REF_NUM_UL_SLOTS && g >= 0 && g < ST5_REF_GROUPS_PER_SLOT,
+      "frame %d slot %d sectionId %d is not in the capture",
+      job->frame,
+      job->slot_in_frame,
+      job->section_id);
+  st5_jobs_seen[k][g]++;
+  const st5_ref_group_t r = st5_ref_group(k, g);
+  ST5_CHECK(job->symbol == 0 && job->num_symbols == r.num_symbol && job->start_prb == r.start_prb && job->num_prb == r.num_prb
+                && job->re_mask == r.re_mask,
+            "slot %d group %d: symbol %d+%d PRB %d+%d reMask 0x%03x, expected 0+%d %d+%d 0x%03x",
+            abs_slot,
+            g,
+            job->symbol,
+            job->num_symbols,
+            job->start_prb,
+            job->num_prb,
+            job->re_mask,
+            r.num_symbol,
+            r.start_prb,
+            r.num_prb,
+            r.re_mask);
+  ST5_CHECK(job->a_ipn_per_sym == r.se24.aIpnPerSym && job->ant_dmrs_snr == r.se24.antDmrsSnr
+                && job->user_group_size == r.se24.userGroupSize && job->user_group_id == r.se24.userGroupId,
+            "slot %d group %d: SE 24 header differs",
+            abs_slot,
+            g);
+  ST5_CHECK(job->num_layers == r.n_layers, "slot %d group %d: %d layers, expected %d", abs_slot, g, job->num_layers, r.n_layers);
+  for (int l = 0; l < r.n_layers; l++) {
+    const ug_layer_t *ly = &job->layers[l];
+    ST5_CHECK(ly->eaxc == r.want_eaxc[l] && ly->ue_id == r.want_ue_id[l] && ly->ue == r.want_ue_id[l] >> 3
+                  && ly->layer == (r.want_ue_id[l] & 7),
+              "slot %d group %d layer %d: eAxC 0x%04x ueId %d (UE %d layer %d), expected 0x%04x %d",
+              abs_slot,
+              g,
+              l,
+              ly->eaxc,
+              ly->ue_id,
+              ly->ue,
+              ly->layer,
+              r.want_eaxc[l],
+              r.want_ue_id[l]);
+    ST5_CHECK(se24_entry_eq(&ly->dmrs, &r.want_dmrs[l]), "slot %d group %d layer %d: SE 24 entry differs", abs_slot, g, l);
+  }
+}
+
+static void st5_poll_jobs(void *ctx)
+{
+  ug_job_t job;
+  while (poll_ug_job(ctx, &job) == 0)
+    if (st5_ref)
+      st5_check_job(&job);
+}
+
+static bool st5_report(const oru_packet_processor_stats_t *stats)
+{
+  for (int k = 0; k < ST5_REF_NUM_UL_SLOTS; k++)
+    for (int g = 0; g < ST5_REF_GROUPS_PER_SLOT; g++)
+      if (st5_jobs_seen[k][g] != 1 && st5_errors++ < 20)
+        printf("user group %d of UL slot %d: %d jobs, expected 1\n", g, k, st5_jobs_seen[k][g]);
+  printf("Section Type 5 reference: %lu messages, %lu sections, %lu jobs (expected %d), %lu errors\n",
+         stats->cplane_received_st5,
+         stats->cplane_st5_sections,
+         st5_jobs,
+         ST5_REF_NUM_GROUPS,
+         st5_errors);
+  return st5_errors == 0 && st5_jobs == ST5_REF_NUM_GROUPS && stats->cplane_received_st5 == 2 * ST5_REF_NUM_UL_SLOTS
+         && stats->cplane_st5_sections == ST5_REF_NUM_GROUPS && stats->cplane_err_st5_dir == 0 && stats->cplane_err_st5_cfg == 0
+         && stats->cplane_err_st5_se10 == 0 && stats->cplane_err_st5_no_layer == 0 && stats->cplane_err_st5_se24 == 0
+         && stats->cplane_err_st5_ext == 0 && stats->cplane_err_st5_section == 0 && stats->ug_jobs_pool_exhausted == 0;
+}
+
 // True if the capture's C-plane scheduled DL on this symbol
 static bool ref_dl_symbol_announced(int frame, int slot, int symbol)
 {
@@ -544,6 +651,7 @@ int main(int argc, char *argv[])
         "Usage: %s <pcap_file> <numerology> <initial_symbol> <num_dl_slots> <num_ul_slots> <num_dl_symbols> <num_ul_symbols> "
         "<tdd_pattern_length_slots> <mtu> <prach_eaxc_offset> [<num_bf_weights> <min_ext1_received>] "
         "[--xran-ext1-reference|--xran-ext11-reference <expected_cplane> <expected_uplane> [--xran-prach <expected_prach>]] "
+        "[--st5-reference] "
         "-- <eal args>\n",
         argv[0]);
     return 1;
@@ -598,6 +706,8 @@ int main(int argc, char *argv[])
       ref_ext_type = strcmp(argv[i], "--xran-ext1-reference") == 0 ? 1 : 11;
       ref_exp_cplane = strtoull(argv[++i], NULL, 0);
       ref_exp_uplane = strtoull(argv[++i], NULL, 0);
+    } else if (strcmp(argv[i], "--st5-reference") == 0) {
+      st5_ref = true;
     } else if (strcmp(argv[i], "--xran-prach") == 0 && i + 1 < eal_args_start) {
       ref_prach = true;
       ref_exp_prach = strtoull(argv[++i], NULL, 0);
@@ -656,6 +766,10 @@ int main(int argc, char *argv[])
                                     0);
   assert(ctx != NULL);
   set_num_bf_weights(ctx, num_bf_weights);
+  if (st5_ref) {
+    const xran_dmrs_bf_cfg_t cfg = st5_ref_cfg();
+    set_dmrs_bf_config(ctx, &cfg);
+  }
 
   char errbuf[PCAP_ERRBUF_SIZE];
   pcap_t *pcap = pcap_open_offline(argv[1], errbuf);
@@ -751,6 +865,7 @@ int main(int argc, char *argv[])
             int slot = (s / 14) % (10 * (1 << numerology));
             int sym = s % 14;
             write_prach_iq(ctx, txdataF, PCAP_NUM_ANT, frame, slot, sym);
+            st5_poll_jobs(ctx);
 
             // Drain ready jobs to prevent ring overflow
             int f, sl, sy;
@@ -784,6 +899,7 @@ int main(int argc, char *argv[])
   // Flush remaining symbols
   for (int i = 0; i < 100; i++) {
     handle_absolute_symbol_tick(ctx, ++last_tick_sym);
+    st5_poll_jobs(ctx);
     // Drain ready jobs to prevent ring overflow during flush
     int f, sl, sy;
     uint64_t hf;
@@ -860,6 +976,10 @@ int main(int argc, char *argv[])
   }
   if (ref_prach && stats.cplane_received_prach != ref_exp_prach) {
     printf("FAIL: %lu PRACH C-plane received by the processor, expected %lu\n", stats.cplane_received_prach, ref_exp_prach);
+    return 1;
+  }
+  if (st5_ref && !st5_report(&stats)) {
+    printf("FAIL: Section Type 5 reference capture checks\n");
     return 1;
   }
   if (ref_ext_type && !ref_report(ref_exp_cplane, ref_exp_uplane, ref_exp_prach)) {
