@@ -3,7 +3,7 @@
 set(DPDK_TEST_ARGS "--no-huge" "--iova-mode=va" "--no-pci" "-m" "1024")
 
 add_executable(test_oru_packet_processor test_oru_packet_processor.c)
-target_link_libraries(test_oru_packet_processor PRIVATE oru_packet_processor fh_compression log_headers PkgConfig::dpdk)
+target_link_libraries(test_oru_packet_processor PRIVATE oru_packet_processor xran_pkt fh_compression log_headers PkgConfig::dpdk)
 target_include_directories(test_oru_packet_processor PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../common/xran_pkt)
 add_dependencies(tests test_oru_packet_processor)
 add_test(NAME test_oru_packet_processor COMMAND test_oru_packet_processor ${DPDK_TEST_ARGS} "--file-prefix=test_oru_packet_processor" "--vdev=net_null0" "--vdev=net_null1")
