@@ -14,6 +14,7 @@
 #include <rte_byteorder.h>
 #include "xran_pkt_api.h"
 #include "xran_pkt_up.h"
+#include "xran_pkt_ulpi.h"
 #include "oru_packet_processor.h"
 #include "fh_compression.h"
 
@@ -3965,6 +3966,177 @@ void test_cplane_builders()
   printf("C-Plane builders round-trip passed!\n");
 }
 
+// One section of a Section Type 5 C-Plane message. A non-empty ext sets ef and is appended after the section.
+typedef struct {
+  uint16_t section_id;
+  uint16_t ue_id;
+  int start_prbc;
+  int num_prbc;
+  int num_symbol;
+  const uint8_t *ext;
+  size_t ext_len;
+} test_section5_t;
+
+// Sends one Section Type 5 C-Plane message for eAxC eaxc at symbol sym (numerology 1) with the n sections of sec
+static void send_st5_message(void *ctx, int dir, uint64_t sym, uint16_t eaxc, const test_section5_t *sec, int n)
+{
+  const int num_symbols_per_frame = 10 * 2 * 14;
+  const int slot_in_frame = (sym % num_symbols_per_frame) / 14;
+  struct rte_mbuf *mbuf = rte_pktmbuf_alloc(mp);
+  assert(mbuf != NULL);
+  struct xran_ecpri_hdr *ecpri = (struct xran_ecpri_hdr *)rte_pktmbuf_append(mbuf, sizeof(struct xran_ecpri_hdr));
+  ecpri->ecpri_xtc_id = rte_cpu_to_be_16(eaxc);
+  struct xran_cp_radioapp_section5_header *apphdr =
+      (struct xran_cp_radioapp_section5_header *)rte_pktmbuf_append(mbuf, sizeof(struct xran_cp_radioapp_section5_header));
+  memset(apphdr, 0, sizeof(*apphdr));
+  apphdr->cmnhdr.field.dataDirection = dir;
+  apphdr->cmnhdr.field.payloadVer = XRAN_PAYLOAD_VER;
+  apphdr->cmnhdr.field.frameId = (sym / num_symbols_per_frame) % 256;
+  apphdr->cmnhdr.field.subframeId = slot_in_frame / 2;
+  apphdr->cmnhdr.field.slotId = slot_in_frame % 2;
+  apphdr->cmnhdr.field.startSymbolId = sym % 14;
+  apphdr->cmnhdr.numOfSections = n;
+  apphdr->cmnhdr.sectionType = XRAN_CP_SECTIONTYPE_5;
+  apphdr->cmnhdr.field.all_bits = rte_cpu_to_be_32(apphdr->cmnhdr.field.all_bits);
+  for (int i = 0; i < n; i++) {
+    struct xran_cp_radioapp_section5 *s =
+        (struct xran_cp_radioapp_section5 *)rte_pktmbuf_append(mbuf, sizeof(struct xran_cp_radioapp_section5));
+    assert(s != NULL);
+    memset(s, 0, sizeof(*s));
+    s->hdr.u.s5.numSymbol = sec[i].num_symbol;
+    s->hdr.u.s5.ueId = sec[i].ue_id;
+    s->hdr.u.s5.ef = sec[i].ext_len > 0;
+    s->hdr.u.s5.reMask = 0xFFF;
+    s->hdr.u1.common.sectionId = sec[i].section_id;
+    s->hdr.u1.common.startPrbc = sec[i].start_prbc;
+    s->hdr.u1.common.numPrbc = sec[i].num_prbc;
+    xran_swap_be64_inplace(s);
+    if (sec[i].ext_len > 0) {
+      uint8_t *dst = (uint8_t *)rte_pktmbuf_append(mbuf, sec[i].ext_len);
+      assert(dst != NULL);
+      memcpy(dst, sec[i].ext, sec[i].ext_len);
+    }
+  }
+  handle_cplane_packet(ctx, mbuf);
+}
+
+// SE 24 with one CP-OFDM entry (DMRS on symbol 2, port dmrs_port), from the P2 encoder, into buf. Returns its length.
+static size_t build_st5_se24(uint8_t *buf, size_t avail, bool ef, uint8_t dmrs_port, uint16_t first_prb, uint16_t last_prb)
+{
+  const xran_se24_hdr_t hdr = {.ef = ef, .userGroupSize = 1, .userGroupId = 0};
+  const xran_se24_entry_t entry = {.entryType = XRAN_SE24_ENTRY_CP_OFDM,
+                                   .dmrsPortNumber = dmrs_port,
+                                   .ueIdReset = 1,
+                                   .dmrsSymbolMask = 1 << 2,
+                                   .scrambling = 0x1234,
+                                   .firstPrb = first_prb,
+                                   .lastPrb = last_prb,
+                                   .cdmWithoutData = 2};
+  size_t len;
+  assert(xran_encode_se24(&hdr, &entry, 1, buf, avail, &len) == XRAN_EXT_OK);
+  return len;
+}
+
+// DMRS-BF config of the Section Type 5 tests: eAxC 0x0100 with members 0x0101 to 0x0107
+static xran_dmrs_bf_cfg_t test_dmrs_bf_cfg(void)
+{
+  xran_dmrs_bf_cfg_t cfg = {.mode = XRAN_DMRS_BF_NEQ,
+                            .ue_id_layer_bits = 3,
+                            .se10_beam_group_type = XRAN_SE10_BGT_10B,
+                            .weight_group_size = 12,
+                            .continuity_block_prbs = 1,
+                            .num_port_lists = 1};
+  cfg.port_lists[0].representative = 0x0100;
+  cfg.port_lists[0].num_members = 7;
+  for (int m = 0; m < 7; m++)
+    cfg.port_lists[0].members[m] = 0x0101 + m;
+  return cfg;
+}
+
+// The O-RU decodes a UL Section Type 5 message with the Section Type 1 timing and TDD checks. It makes no Section Type
+// 1 job from it, and it drops a DL message.
+void test_st5_dispatch(void)
+{
+  printf("Testing Section Type 5 dispatch...\n");
+  void *ctx = init_ul_test_ctx(); // symbol 47; UL symbols 42-69
+  uint8_t se24[2][64];
+  const size_t se24_len0 = build_st5_se24(se24[0], sizeof(se24[0]), false, 0, 0, 19);
+  const size_t se24_len1 = build_st5_se24(se24[1], sizeof(se24[1]), false, 1, 20, 49);
+  const test_section5_t sec[2] = {
+      {.section_id = 1, .ue_id = 8, .start_prbc = 0, .num_prbc = 20, .num_symbol = 4, .ext = se24[0], .ext_len = se24_len0},
+      {.section_id = 2, .ue_id = 16, .start_prbc = 20, .num_prbc = 30, .num_symbol = 4, .ext = se24[1], .ext_len = se24_len1},
+  };
+
+  // Without the DMRS-BF config, the O-RU drops Section Type 5
+  send_st5_message(ctx, XRAN_DIR_UL, 52, 0, sec, 1);
+  oru_packet_processor_stats_t stats;
+  get_packet_processor_stats(ctx, &stats);
+  assert(stats.cplane_received_st5 == 1 && stats.cplane_err_st5_cfg == 1 && stats.cplane_st5_sections == 0);
+  const xran_dmrs_bf_cfg_t cfg = test_dmrs_bf_cfg();
+  set_dmrs_bf_config(ctx, &cfg);
+
+  send_st5_message(ctx, XRAN_DIR_UL, 52, 0, sec, 1);
+  get_packet_processor_stats(ctx, &stats);
+  assert(stats.cplane_received_st5 == 2 && stats.cplane_st5_sections == 1);
+  assert(stats.cplane_received_ul == 0 && stats.cplane_received_other == 0 && stats.cplane_err_hdr == 0);
+  assert(stats.cplane_err_sect_ext_other == 0 && stats.cplane_err_sect_ext_chain == 0);
+  assert(count_ul_jobs(ctx) == 0);
+
+  // Two sections, each with its own extension chain
+  send_st5_message(ctx, XRAN_DIR_UL, 52, 0, sec, 2);
+  get_packet_processor_stats(ctx, &stats);
+  assert(stats.cplane_received_st5 == 3 && stats.cplane_st5_sections == 3);
+
+  // DL, and early (beyond T2a_max_cp)
+  send_st5_message(ctx, XRAN_DIR_DL, 52, 0, sec, 1);
+  send_st5_message(ctx, XRAN_DIR_UL, 47 + 280, 0, sec, 1);
+  get_packet_processor_stats(ctx, &stats);
+  assert(stats.cplane_received_st5 == 5 && stats.cplane_st5_sections == 3);
+  assert(stats.cplane_err_st5_dir == 1 && stats.cplane_err_early == 1);
+
+  // A truncated extension chain hides the section's DMRS configuration: no section
+  const test_section5_t cut = {.section_id = 3, .num_prbc = 10, .num_symbol = 4, .ext = se24[0], .ext_len = 4};
+  send_st5_message(ctx, XRAN_DIR_UL, 52, 0, &cut, 1);
+  get_packet_processor_stats(ctx, &stats);
+  assert(stats.cplane_st5_sections == 3 && stats.cplane_err_sect_ext_other == 1);
+  cleanup_packet_processor(ctx);
+
+  // With eAxC lists, the O-RU takes Section Type 5 only on a UL eAxC: not on an SRS eAxC or an eAxC on no list
+  oru_eaxc_lists_t lists = {.key_mask = 0xFFFF};
+  lists.num[ORU_EAXC_DL] = lists.num[ORU_EAXC_UL] = lists.num[ORU_EAXC_SRS] = 1;
+  lists.id[ORU_EAXC_DL][0] = lists.id[ORU_EAXC_UL][0] = 0x0100;
+  lists.id[ORU_EAXC_SRS][0] = 0x0200;
+  ctx = init_packet_processor(1,
+                              100,
+                              200,
+                              400,
+                              100,
+                              300,
+                              2,
+                              2,
+                              0,
+                              0,
+                              5,
+                              test_alloc_mbuf,
+                              test_send_mbuf_no_frag,
+                              NULL,
+                              1500,
+                              &lists,
+                              FH_COMP_NONE,
+                              0);
+  assert(ctx != NULL);
+  handle_absolute_symbol_tick(ctx, 47);
+  set_dmrs_bf_config(ctx, &cfg);
+  send_st5_message(ctx, XRAN_DIR_UL, 52, 0x0200, sec, 1);
+  send_st5_message(ctx, XRAN_DIR_UL, 52, 0x0300, sec, 1);
+  send_st5_message(ctx, XRAN_DIR_UL, 52, 0x0100, sec, 1);
+  get_packet_processor_stats(ctx, &stats);
+  assert(stats.cplane_received_st5 == 3 && stats.invalid_eaxc_id == 2 && stats.cplane_st5_sections == 1);
+
+  cleanup_packet_processor(ctx);
+  printf("Section Type 5 dispatch passed!\n");
+}
+
 int main(int argc, char **argv)
 {
   setup_dpdk(argc, argv);
@@ -3991,6 +4163,8 @@ int main(int argc, char **argv)
   test_multi_section_extensions_and_truncation();
   usleep(10000);
   test_section_id_repeated();
+  usleep(10000);
+  test_st5_dispatch();
   usleep(10000);
   test_cplane_uplane_match();
 
