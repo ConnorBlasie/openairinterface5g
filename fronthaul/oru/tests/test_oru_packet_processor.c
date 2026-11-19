@@ -3975,6 +3975,8 @@ typedef struct {
   int num_symbol;
   const uint8_t *ext;
   size_t ext_len;
+  int rb;
+  int sym_inc;
 } test_section5_t;
 
 // Sends one Section Type 5 C-Plane message for eAxC eaxc at symbol sym (numerology 1) with the n sections of sec
@@ -4010,6 +4012,8 @@ static void send_st5_message(void *ctx, int dir, uint64_t sym, uint16_t eaxc, co
     s->hdr.u1.common.sectionId = sec[i].section_id;
     s->hdr.u1.common.startPrbc = sec[i].start_prbc;
     s->hdr.u1.common.numPrbc = sec[i].num_prbc;
+    s->hdr.u1.common.rb = sec[i].rb;
+    s->hdr.u1.common.symInc = sec[i].sym_inc;
     xran_swap_be64_inplace(s);
     if (sec[i].ext_len > 0) {
       uint8_t *dst = (uint8_t *)rte_pktmbuf_append(mbuf, sec[i].ext_len);
@@ -4241,6 +4245,352 @@ void test_st5_se10(void)
   printf("Section Type 5 SE 10 passed!\n");
 }
 
+// SE 24 entries of user group g with n_layers layers: a long entry, then inherit entries. Even groups are CP-OFDM with
+// entryType 0, odd groups DFT-s-OFDM with entryType 1.
+static void ug_se24_entries(int g, int n_layers, int start_prb, int num_prb, xran_se24_entry_t *entries)
+{
+  const bool dft = g & 1;
+  entries[0] = (xran_se24_entry_t){.entryType = dft ? XRAN_SE24_ENTRY_DFT_S_OFDM : XRAN_SE24_ENTRY_CP_OFDM,
+                                   .dmrsPortNumber = 0,
+                                   .ueIdReset = 1,
+                                   .dmrsSymbolMask = 1 << (2 + g % 4),
+                                   .scrambling = 100 + g,
+                                   .nscid = !dft && (g & 2),
+                                   .firstPrb = start_prb,
+                                   .lastPrb = start_prb + num_prb - 1,
+                                   .dType = !dft,
+                                   .cdmWithoutData = dft ? 0 : 1,
+                                   .lowPaprType = dft ? 1 : 0,
+                                   .hoppingMode = dft ? 2 : 0};
+  for (int l = 1; l < n_layers; l++)
+    entries[l] = (xran_se24_entry_t){.entryType = dft ? XRAN_SE24_ENTRY_INHERIT_RESET : XRAN_SE24_ENTRY_INHERIT_PERSIST,
+                                     .dmrsPortNumber = l};
+}
+
+static void assert_se24_entry_eq(const xran_se24_entry_t *a, const xran_se24_entry_t *b)
+{
+  assert(a->entryType == b->entryType && a->dmrsPortNumber == b->dmrsPortNumber && a->ueIdReset == b->ueIdReset);
+  assert(a->dmrsSymbolMask == b->dmrsSymbolMask && a->scrambling == b->scrambling && a->nscid == b->nscid);
+  assert(a->firstPrb == b->firstPrb && a->lastPrb == b->lastPrb);
+  assert(a->dType == b->dType && a->cdmWithoutData == b->cdmWithoutData && a->lambda == b->lambda);
+  assert(a->lowPaprType == b->lowPaprType && a->hoppingMode == b->hoppingMode);
+}
+
+// The O-RU makes one user-group job for each Section Type 5 section, equal to the encoder input: 1, 2, 4 and 8 user
+// groups in one slot, with 1 and 2 UE layers each. 2-layer groups alternate SE 10 10b and 11b.
+static void check_ug_jobs(void *ctx, int n_groups, int n_layers)
+{
+  uint8_t chains[8][128];
+  test_section5_t sec[8];
+  xran_se24_entry_t entries[8][2];
+  for (int g = 0; g < n_groups; g++) {
+    const int start_prb = 12 * g;
+    const int num_prb = 12;
+    ug_se24_entries(g, n_layers, start_prb, num_prb, entries[g]);
+    size_t len = 0;
+    if (n_layers == 2) {
+      // 10b: representative 0x0100, then member 0x0101. 11b: firstPortListIndex 3 (0x0102), then index 1 (0x0100).
+      const bool bgt11 = g & 1;
+      const xran_se10_hdr_t se10 = {.ef = 1,
+                                    .beamGroupType = bgt11 ? XRAN_SE10_BGT_11B : XRAN_SE10_BGT_10B,
+                                    .numPortc = bgt11 ? 2 : 1, // 11b counts the section header port
+                                    .firstPortListIndex = bgt11 ? 3 : 0};
+      const xran_se10_port_t port = {.id = (g + 1) << 3 | 1, .portListIndex = bgt11 ? 1 : 0};
+      assert(xran_encode_se10(&se10, &port, chains[g], sizeof(chains[g]), &len) == XRAN_EXT_OK);
+    }
+    const xran_se24_hdr_t se24 = {.aIpnPerSym = g & 1, .antDmrsSnr = (g >> 1) & 1, .userGroupSize = 0, .userGroupId = g};
+    size_t se24_len;
+    assert(xran_encode_se24(&se24, entries[g], n_layers, chains[g] + len, sizeof(chains[g]) - len, &se24_len) == XRAN_EXT_OK);
+    sec[g] = (test_section5_t){.section_id = 10 + g,
+                               .ue_id = (g + 1) << 3,
+                               .start_prbc = start_prb,
+                               .num_prbc = num_prb,
+                               .num_symbol = 4,
+                               .ext = chains[g],
+                               .ext_len = len + se24_len};
+  }
+  send_st5_message(ctx, XRAN_DIR_UL, 52, 0x0100, sec, n_groups);
+
+  for (int g = 0; g < n_groups; g++) {
+    ug_job_t job;
+    assert(poll_ug_job(ctx, &job) == 0);
+    // Symbol 52 at numerology 1: slot 3, symbol 10
+    assert(job.hyper_frame == 0 && job.frame == 0 && job.slot_in_frame == 3 && job.symbol == 10 && job.num_symbols == 4);
+    assert(job.section_id == 10 + g && job.start_prb == 12 * g && job.num_prb == 12 && job.re_mask == 0xFFF);
+    assert(job.a_ipn_per_sym == (g & 1) && job.ant_dmrs_snr == ((g >> 1) & 1));
+    assert(job.user_group_size == 0 && job.user_group_id == g);
+    assert(job.num_layers == n_layers);
+    const bool bgt11 = g & 1;
+    const uint16_t eaxc[2] = {n_layers == 2 && bgt11 ? 0x0102 : 0x0100, n_layers == 2 && bgt11 ? 0x0100 : 0x0101};
+    for (int l = 0; l < n_layers; l++) {
+      const ug_layer_t *ly = &job.layers[l];
+      assert(ly->eaxc == eaxc[l] && ly->ue_id == ((g + 1) << 3 | l) && ly->ue == g + 1 && ly->layer == l);
+      // Inherit entries take the first entry, with their own port and the ueIdReset of their entryType.
+      // DFT-s-OFDM has dType 0 and cdmWithoutData 2 (CUS v16.01 7.7.24.3).
+      xran_se24_entry_t want = entries[g][0];
+      want.dmrsPortNumber = l;
+      if (l > 0)
+        want.ueIdReset = entries[g][l].entryType == XRAN_SE24_ENTRY_INHERIT_RESET;
+      if (want.entryType == XRAN_SE24_ENTRY_DFT_S_OFDM) {
+        want.dType = 0;
+        want.cdmWithoutData = 2;
+        want.lambda = 0;
+      } else {
+        want.lowPaprType = 0;
+        want.hoppingMode = 0;
+      }
+      assert_se24_entry_eq(&ly->dmrs, &want);
+    }
+  }
+  ug_job_t job;
+  assert(poll_ug_job(ctx, &job) == -1);
+}
+
+// Sends one section on eAxC 0x0100 with extension chain [chain, chain + len) and returns the stats after it
+static oru_packet_processor_stats_t send_st5_chain(void *ctx, uint16_t ue_id, const uint8_t *chain, size_t len)
+{
+  const test_section5_t sec = {.section_id = 1, .ue_id = ue_id, .num_prbc = 10, .num_symbol = 4, .ext = chain, .ext_len = len};
+  send_st5_message(ctx, XRAN_DIR_UL, 52, 0x0100, &sec, 1);
+  oru_packet_processor_stats_t stats;
+  get_packet_processor_stats(ctx, &stats);
+  return stats;
+}
+
+// Extension of 4 bytes (extLen 1) of type ext_type into buf, with zero content. Section Type 5 parsing reads only the
+// type and the length of SE 25 to SE 27, and rejects the other types before it reads their content.
+static size_t raw_ext(uint8_t *buf, bool ef, uint8_t ext_type)
+{
+  buf[0] = (ef ? 0x80 : 0) | ext_type;
+  buf[1] = 1;
+  buf[2] = 0;
+  buf[3] = 0;
+  return 4;
+}
+
+// SE 6, 12 and 13 change the PRBs and symbols of a section, and SE 25 to SE 27 must follow SE 24 (CUS v16.01 7.7.24.2,
+// 12.6.1.3.1.2): the O-RU counts these sections and makes no job. SE 26 after SE 24 is accepted. Adds 1 job.
+static void check_st5_extensions(void *ctx)
+{
+  uint8_t chain[64];
+  size_t len;
+  oru_packet_processor_stats_t st0, st;
+  get_packet_processor_stats(ctx, &st0);
+  const uint8_t not_allowed[] = {XRAN_CP_SECTIONEXTCMD_6, 12, 13, XRAN_CP_SECTIONEXTCMD_1}; // SE 6, 12, 13 and 1
+  for (int i = 0; i < 4; i++) {
+    len = raw_ext(chain, true, not_allowed[i]);
+    len += build_st5_se24(chain + len, sizeof(chain) - len, false, 0, 0, 9);
+    st = send_st5_chain(ctx, 8, chain, len);
+    assert(st.cplane_err_st5_ext == st0.cplane_err_st5_ext + i + 1);
+  }
+  len = raw_ext(chain, true, XRAN_CP_SECTIONEXTCMD_26);
+  len += build_st5_se24(chain + len, sizeof(chain) - len, false, 0, 0, 9);
+  st = send_st5_chain(ctx, 8, chain, len);
+  assert(st.cplane_err_st5_ext == st0.cplane_err_st5_ext + 5 && st.cplane_st5_sections == st0.cplane_st5_sections);
+  len = build_st5_se24(chain, sizeof(chain), true, 0, 0, 9);
+  len += raw_ext(chain + len, false, XRAN_CP_SECTIONEXTCMD_26);
+  st = send_st5_chain(ctx, 8, chain, len);
+  assert(st.cplane_err_st5_ext == st0.cplane_err_st5_ext + 5 && st.cplane_st5_sections == st0.cplane_st5_sections + 1);
+  ug_job_t job;
+  assert(poll_ug_job(ctx, &job) == 0 && poll_ug_job(ctx, &job) == -1);
+}
+
+// Sends one section at symbol 52 (startSymbolId 10) with the given fields and an SE 24, and returns the stats after it
+static oru_packet_processor_stats_t send_st5_fields(void *ctx, int rb, int sym_inc, int start_prbc, int num_prbc, int num_symbol)
+{
+  uint8_t se24[64];
+  const test_section5_t sec = {.section_id = 1,
+                               .ue_id = 8,
+                               .rb = rb,
+                               .sym_inc = sym_inc,
+                               .start_prbc = start_prbc,
+                               .num_prbc = num_prbc,
+                               .num_symbol = num_symbol,
+                               .ext = se24,
+                               .ext_len = build_st5_se24(se24, sizeof(se24), false, 0, 0, 9)};
+  send_st5_message(ctx, XRAN_DIR_UL, 52, 0x0100, &sec, 1);
+  oru_packet_processor_stats_t stats;
+  get_packet_processor_stats(ctx, &stats);
+  return stats;
+}
+
+// rb 1, symInc 1, a numSymbol of 0, 15 or past the end of the slot, and PRBs past the carrier (100 PRBs) are counted
+// and make no job (CUS v16.01 7.5.3.2, 7.5.3.7). numPrbc 0 is all PRBs from PRB 0, whatever startPrbc is (7.5.3.6).
+// Adds 4 jobs.
+static void check_st5_section_fields(void *ctx)
+{
+  oru_packet_processor_stats_t st0, st;
+  get_packet_processor_stats(ctx, &st0);
+  send_st5_fields(ctx, 1, 0, 0, 10, 4); // rb 1
+  send_st5_fields(ctx, 0, 1, 0, 10, 4); // symInc 1
+  send_st5_fields(ctx, 0, 0, 0, 10, 0); // numSymbol 0
+  send_st5_fields(ctx, 0, 0, 0, 10, 15); // numSymbol 15
+  send_st5_fields(ctx, 0, 0, 0, 10, 5); // symbols 10 to 14
+  st = send_st5_fields(ctx, 0, 0, 95, 10, 4); // PRBs 95 to 104
+  assert(st.cplane_err_st5_section == st0.cplane_err_st5_section + 6 && st.cplane_st5_sections == st0.cplane_st5_sections);
+
+  ug_job_t job;
+  st = send_st5_fields(ctx, 0, 0, 0, 10, 4); // symbols 10 to 13: the end of the slot
+  assert(st.cplane_st5_sections == st0.cplane_st5_sections + 1);
+  assert(poll_ug_job(ctx, &job) == 0 && job.symbol == 10 && job.num_symbols == 4);
+  send_st5_fields(ctx, 0, 0, 0, 10, 1);
+  assert(poll_ug_job(ctx, &job) == 0 && job.num_symbols == 1);
+  send_st5_fields(ctx, 0, 0, 90, 10, 4); // PRBs 90 to 99: the end of the carrier
+  assert(poll_ug_job(ctx, &job) == 0 && job.start_prb == 90 && job.num_prb == 10);
+  st = send_st5_fields(ctx, 0, 0, 5, 0, 4); // numPrbc 0 with startPrbc 5
+  assert(st.cplane_err_st5_section == st0.cplane_err_st5_section + 6 && st.cplane_st5_sections == st0.cplane_st5_sections + 4);
+  assert(poll_ug_job(ctx, &job) == 0 && job.start_prb == 0 && job.num_prb == 100);
+  assert(poll_ug_job(ctx, &job) == -1);
+}
+
+void test_st5_ug_jobs(void)
+{
+  printf("Testing Section Type 5 user-group jobs...\n");
+  void *ctx = init_ul_test_ctx();
+  const xran_dmrs_bf_cfg_t cfg = test_dmrs_bf_cfg();
+  set_dmrs_bf_config(ctx, &cfg);
+  const int groups[] = {1, 2, 4, 8};
+  for (int i = 0; i < 4; i++)
+    for (int n_layers = 1; n_layers <= 2; n_layers++)
+      check_ug_jobs(ctx, groups[i], n_layers);
+  oru_packet_processor_stats_t st;
+  get_packet_processor_stats(ctx, &st);
+  assert(st.cplane_st5_sections == 2 * (1 + 2 + 4 + 8) && st.cplane_err_st5_se24 == 0 && st.cplane_err_st5_se10 == 0);
+
+  // SE 24 with a different number of entries than UE layers. Inherit entries are 1 byte, so only a difference that
+  // changes the padded extLen can be seen (7.7.24.3).
+  const xran_se10_hdr_t bgt10_1 = {.ef = 1, .beamGroupType = XRAN_SE10_BGT_10B, .numPortc = 1};
+  const xran_se10_hdr_t bgt10_3 = {.ef = 1, .beamGroupType = XRAN_SE10_BGT_10B, .numPortc = 3};
+  const xran_se10_port_t ports[3] = {{.id = 9}, {.id = 10}, {.id = 11}};
+  const xran_se24_hdr_t se24_hdr = {0};
+  xran_se24_entry_t two_long[2];
+  ug_se24_entries(0, 1, 0, 10, &two_long[0]);
+  two_long[1] = two_long[0];
+  uint8_t chain[256];
+  size_t len, se24_len;
+  // 1 layer, 2 long entries
+  assert(xran_encode_se24(&se24_hdr, two_long, 2, chain, sizeof(chain), &len) == XRAN_EXT_OK);
+  st = send_st5_chain(ctx, 8, chain, len);
+  assert(st.cplane_err_st5_se24 == 1);
+  // 4 layers, 1 long entry
+  assert(xran_encode_se10(&bgt10_3, ports, chain, sizeof(chain), &len) == XRAN_EXT_OK);
+  assert(xran_encode_se24(&se24_hdr, two_long, 1, chain + len, sizeof(chain) - len, &se24_len) == XRAN_EXT_OK);
+  st = send_st5_chain(ctx, 8, chain, len + se24_len);
+  assert(st.cplane_err_st5_se24 == 2);
+  // 2 layers, 2 long entries: correct
+  assert(xran_encode_se10(&bgt10_1, ports, chain, sizeof(chain), &len) == XRAN_EXT_OK);
+  assert(xran_encode_se24(&se24_hdr, two_long, 2, chain + len, sizeof(chain) - len, &se24_len) == XRAN_EXT_OK);
+  st = send_st5_chain(ctx, 8, chain, len + se24_len);
+  assert(st.cplane_err_st5_se24 == 2 && st.cplane_st5_sections == 31);
+
+  // No SE 24, two SE 24, and SE 10 after SE 24 (12.6.1.3.1.2)
+  const xran_se10_hdr_t bgt10_1_last = {.beamGroupType = XRAN_SE10_BGT_10B, .numPortc = 1};
+  assert(xran_encode_se10(&bgt10_1_last, ports, chain, sizeof(chain), &len) == XRAN_EXT_OK);
+  st = send_st5_chain(ctx, 8, chain, len);
+  assert(st.cplane_err_st5_se24 == 3);
+  const xran_se24_hdr_t se24_more = {.ef = 1};
+  assert(xran_encode_se24(&se24_more, two_long, 1, chain, sizeof(chain), &len) == XRAN_EXT_OK);
+  assert(xran_encode_se24(&se24_hdr, two_long, 1, chain + len, sizeof(chain) - len, &se24_len) == XRAN_EXT_OK);
+  st = send_st5_chain(ctx, 8, chain, len + se24_len);
+  assert(st.cplane_err_st5_se24 == 4);
+  assert(xran_encode_se24(&se24_more, two_long, 2, chain, sizeof(chain), &len) == XRAN_EXT_OK);
+  assert(xran_encode_se10(&bgt10_1_last, ports, chain + len, sizeof(chain) - len, &se24_len) == XRAN_EXT_OK);
+  st = send_st5_chain(ctx, 8, chain, len + se24_len);
+  assert(st.cplane_err_st5_se10 == 1);
+
+  // No scheduled UE layer
+  assert(xran_encode_se24(&se24_hdr, two_long, 1, chain, sizeof(chain), &len) == XRAN_EXT_OK);
+  st = send_st5_chain(ctx, 0x7FFF, chain, len);
+  assert(st.cplane_err_st5_no_layer == 1 && st.cplane_err_st5_se10 == 1 && st.cplane_st5_sections == 31);
+  ug_job_t job;
+  assert(poll_ug_job(ctx, &job) == 0 && poll_ug_job(ctx, &job) == -1);
+
+  check_st5_extensions(ctx);
+  check_st5_section_fields(ctx);
+  get_packet_processor_stats(ctx, &st);
+  assert(st.cplane_st5_sections == 31 + 5);
+
+  // Jobs that are not polled fill the pool: 63 jobs, then each section is counted
+  uint8_t se24[64];
+  const size_t one_len = build_st5_se24(se24, sizeof(se24), false, 0, 0, 0);
+  test_section5_t many[65];
+  for (int i = 0; i < 65; i++)
+    many[i] = (test_section5_t){.section_id = 100 + i, .ue_id = 8, .num_prbc = 1, .num_symbol = 4, .ext = se24, .ext_len = one_len};
+  send_st5_message(ctx, XRAN_DIR_UL, 52, 0x0100, many, 65);
+  get_packet_processor_stats(ctx, &st);
+  assert(st.cplane_st5_sections == 31 + 5 + 63 && st.ug_jobs_pool_exhausted == 2);
+
+  cleanup_packet_processor(ctx);
+  printf("Section Type 5 user-group jobs passed!\n");
+}
+
+// Sends one section with the SE 10 at se10 (NULL for none, else 2 layers) and an SE 24 with the entries, then sets
+// byte off of the SE 24 entries to (byte & keep) | set. Returns the stats after it.
+static oru_packet_processor_stats_t send_st5_se24_patched(void *ctx,
+                                                          const xran_se10_hdr_t *se10,
+                                                          const xran_se24_entry_t *entries,
+                                                          int n,
+                                                          size_t off,
+                                                          uint8_t keep,
+                                                          uint8_t set)
+{
+  const xran_se10_port_t ports[1] = {{.id = 9}};
+  const xran_se24_hdr_t hdr = {0};
+  uint8_t chain[128];
+  size_t len = 0, se24_len;
+  if (se10 != NULL)
+    assert(xran_encode_se10(se10, ports, chain, sizeof(chain), &len) == XRAN_EXT_OK);
+  assert(xran_encode_se24(&hdr, entries, n, chain + len, sizeof(chain) - len, &se24_len) == XRAN_EXT_OK);
+  uint8_t *b = chain + len + 4 + off; // after the 4-byte SE 24 header (Table 7.7.24.1-1)
+  *b = (uint8_t)((*b & keep) | set);
+  return send_st5_chain(ctx, 8, chain, len + se24_len);
+}
+
+// The O-RU drops a section whose SE 24 has a value out of range (CUS v16.01 7.7.24.9 to 7.7.24.20). The P2 encoder
+// refuses reserved values, so the test sets them in the encoded bytes (Tables 7.7.24.3-1 to 7.7.24.3-3).
+void test_st5_se24_ranges(void)
+{
+  printf("Testing Section Type 5 SE 24 ranges...\n");
+  void *ctx = init_ul_test_ctx();
+  const xran_dmrs_bf_cfg_t cfg = test_dmrs_bf_cfg();
+  set_dmrs_bf_config(ctx, &cfg);
+  xran_se24_entry_t cp[2], dft;
+  ug_se24_entries(0, 2, 0, 10, cp);
+  ug_se24_entries(1, 1, 0, 10, &dft);
+  const xran_se10_hdr_t bgt10_1 = {.ef = 1, .beamGroupType = XRAN_SE10_BGT_10B, .numPortc = 1};
+
+  oru_packet_processor_stats_t st;
+  send_st5_se24_patched(ctx, NULL, cp, 1, 0, 0xE0, 12); // dmrsPortNumber 12
+  send_st5_se24_patched(ctx, &bgt10_1, cp, 2, 10, 0xE0, 12); // dmrsPortNumber 12 in an entryType 0 entry
+  send_st5_se24_patched(ctx, NULL, cp, 1, 5, 0xCF, 0); // cdmWithoutData 0
+  send_st5_se24_patched(ctx, NULL, cp, 1, 5, 0xF3, 2 << 2); // lambda 2
+  send_st5_se24_patched(ctx, NULL, &dft, 1, 5, 0xFF, 3 << 2); // hoppingMode 3
+  xran_se24_entry_t prb = cp[0];
+  prb.firstPrb = 5;
+  prb.lastPrb = 4;
+  send_st5_se24_patched(ctx, NULL, &prb, 1, 0, 0xFF, 0); // firstPrb > lastPrb
+  prb.firstPrb = 99;
+  prb.lastPrb = 100;
+  st = send_st5_se24_patched(ctx, NULL, &prb, 1, 0, 0xFF, 0); // lastPrb past the 100-PRB carrier
+  assert(st.cplane_err_st5_se24 == 7 && st.cplane_st5_sections == 0);
+  ug_job_t job;
+  assert(poll_ug_job(ctx, &job) == -1);
+
+  // The limits themselves are accepted
+  prb.lastPrb = 99;
+  prb.cdmWithoutData = 3;
+  prb.lambda = 1;
+  st = send_st5_se24_patched(ctx, NULL, &prb, 1, 0, 0xE0, 11); // dmrsPortNumber 11
+  assert(st.cplane_err_st5_se24 == 7 && st.cplane_st5_sections == 1);
+  assert(poll_ug_job(ctx, &job) == 0 && job.layers[0].dmrs.dmrsPortNumber == 11 && job.layers[0].dmrs.lastPrb == 99);
+  dft.hoppingMode = 2;
+  st = send_st5_se24_patched(ctx, NULL, &dft, 1, 0, 0xFF, 0);
+  assert(st.cplane_err_st5_se24 == 7 && st.cplane_st5_sections == 2);
+  assert(poll_ug_job(ctx, &job) == 0 && poll_ug_job(ctx, &job) == -1);
+
+  cleanup_packet_processor(ctx);
+  printf("Section Type 5 SE 24 ranges passed!\n");
+}
+
 int main(int argc, char **argv)
 {
   setup_dpdk(argc, argv);
@@ -4271,6 +4621,10 @@ int main(int argc, char **argv)
   test_st5_dispatch();
   usleep(10000);
   test_st5_se10();
+  usleep(10000);
+  test_st5_ug_jobs();
+  usleep(10000);
+  test_st5_se24_ranges();
   usleep(10000);
   test_cplane_uplane_match();
 
